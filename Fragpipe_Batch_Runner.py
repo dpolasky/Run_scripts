@@ -2,6 +2,8 @@
 Utility for running FragPipe batches from headless mode using a template file (csv).
 Uses windows filechooser to select template file, but could generalize instead
 """
+import functools
+import math
 import pathlib
 import re
 import tkinter
@@ -14,14 +16,15 @@ import datetime
 
 FRAGPIPE_PATH = r"\\corexfs.med.umich.edu\proteomics\dpolasky\tools\_FragPipes\a_current"
 # FRAGPIPE_PATH = r"Z:\dpolasky\tools\_FragPipes\24.0"
-# FRAGPIPE_PATH = r"\\corexfs.med.umich.edu\proteomics\dpolasky\tools\_FragPipes\a_current\bin\fragpipe"
-# FRAGPIPE_PATH = r"\\corexfs.med.umich.edu\proteomics\dpolasky\tools\_FragPipes\current2\bin\fragpipe"
-# FRAGPIPE_PATH = r"\\corexfs.med.umich.edu\proteomics\dpolasky\tools\_FragPipes\21.1\fragpipe\bin\fragpipe"
+# FRAGPIPE_PATH = r"Z:\dpolasky\tools\_FragPipes\22.0"
 # FRAGPIPE_PATH = r"Z:\dpolasky\tools\_FragPipes\19.0-patch-version-comp\bin\fragpipe"
-# FRAGPIPE_PATH = r"Z:\dpolasky\tools\_FragPipes\UCLA-tags\bin\fragpipe"
 # FRAGPIPE_PATH = r"C:\Users\dpolasky\GitRepositories\FragPipe\FragPipe\FragPipe-GUI\build\install\fragpipe\bin\fragpipe.exe"
 
 NEW_FRAGPIPE = True     # if using FragPipe newer than 21.2-build41, passing tools folder instead of individual tool paths
+# FragPipe 25.0-build4 and newer always use the tools folder inside the FragPipe installation (MSFragger, IonQuant,
+# diaTracer, etc. are bundled), so no tools folder or tool paths are passed. Detected automatically from the FragPipe
+# version, overriding NEW_FRAGPIPE.
+INTERNAL_TOOLS_VERSION = (25, 0, 4)
 
 USE_LINUX = True
 # DISABLE_TOOLS = True
@@ -30,7 +33,9 @@ BATCH_INCREMENT = ''    # set to '2' (or higher) for multiple batches in same fo
 OUTPUT_FOLDER_APPEND = '__FraggerResults'
 
 DEFAULT_TOOLS_PATH = r"Z:\dpolasky\tools"
-# DEFAULT_TOOLS_PATH = r"Z:\dpolasky\tools\23.0_tools"
+# DEFAULT_TOOLS_PATH = r"Z:\dpolasky\tools\24.0_tools"
+# DEFAULT_TOOLS_PATH = r"Z:\dpolasky\tools\22.0_tools"
+
 TEMP_TOOLS_NAME = "temp_tools"
 TEMP_TOOLS_FOLDERS = []
 DIA_TRACER_PATH = r"Z:\dpolasky\tools\diaTracer-2.2.1.jar"      # not implemented to change versions of this, just needed for temp tools copying
@@ -119,6 +124,7 @@ class FragpipeRun(object):
     python_path: str
     skip_msfragger_path: str
     database_path: str
+    uses_internal_tools: bool
 
     def __init__(self, fragpipe, workflow, manifest, output, ram, threads, msfragger, philosopher, ionquant, python=None, skip_MSFragger=None, database_path=None, disable_list=None):
         if output == '':
@@ -140,6 +146,7 @@ class FragpipeRun(object):
         shutil.copy(workflow, self.workflow_path)
 
         self.fragpipe_path = fragpipe
+        self.uses_internal_tools = fragpipe_uses_internal_tools(fragpipe)
         self.manifest_path = manifest
         self.ram = ram
         self.threads = threads
@@ -200,36 +207,108 @@ class FragpipeRun(object):
 
     def edit_database(self):
         """
-        Add (or edit) the database with provided override path from the template
+        Add (or edit) the database with provided override path from the template. Built-in workflows have no
+        database.db-path entry, so it is appended if not already present (this used to be inserted before the first
+        crystalc entry, but Crystal-C was removed in FragPipe 25.0-build4)
         :return: void
         :rtype:
         """
-        output = []
-        found_db = False
-        index = 0
-        with open(self.workflow_path, 'r') as readfile:
-            for line in list(readfile):
-                if line.startswith('database.db-path'):
-                    newline = 'database.db-path={}\n'.format(self.database_path)
-                    found_db = True
-                elif line.startswith('crystalc') and not found_db:     # db-path is not in the file, would have been found already
-                    output.append('database.db-path={}\n'.format(self.database_path))
-                    newline = line
-                    found_db = True
-                else:
-                    newline = line
-                output.append(newline)
-                index += 1
-        with open(self.workflow_path, 'w') as outfile:
-            for line in output:
-                outfile.write(line)
+        edit_workflow_params(self.workflow_path, {'database.db-path': self.database_path})
+
+    def specified_tool_paths(self):
+        """
+        get the tool paths that were specified (non-blank) for this run
+        :return: dict of tool name: path
+        :rtype: dict
+        """
+        tool_paths = {'MSFragger': self.msfragger_path, 'Philosopher': self.philosopher_path, 'IonQuant': self.ionquant_path}
+        return {name: path for name, path in tool_paths.items() if path is not None and path.strip() != ''}
 
     def has_no_tool_paths(self):
         """
-        check if all tool paths are specified
+        check if no tool paths are specified
         :return:
         """
-        return self.msfragger_path == '' and self.ionquant_path == '' and self.philosopher_path == ''
+        return len(self.specified_tool_paths()) == 0
+
+
+def parse_fragpipe_version(version_str):
+    """
+    Parse a FragPipe version (e.g. '25.0-build4', or a name containing one like 'fragpipe-25.0-build4') into a tuple
+    for comparison. A release without a build number (e.g. '25.0') sorts after all of its builds.
+    :param version_str: string containing the version
+    :type version_str: str
+    :return: (major, minor, build) tuple, or None if no version found
+    :rtype: tuple | None
+    """
+    match = re.search(r'(\d+)\.(\d+)(?:-build(\d+))?', version_str)
+    if match is None:
+        return None
+    build = int(match.group(3)) if match.group(3) is not None else math.inf
+    return int(match.group(1)), int(match.group(2)), build
+
+
+def get_fragpipe_version(fragpipe_path):
+    """
+    Determine the version of a FragPipe installation from its lib/fragpipe-<version>.jar, falling back to the
+    installation folder name.
+    :param fragpipe_path: path to the FragPipe executable (<install>/bin/fragpipe) or the installation folder
+    :type fragpipe_path: str
+    :return: version tuple (see parse_fragpipe_version), or None if it can't be determined
+    :rtype: tuple | None
+    """
+    path = pathlib.Path(fragpipe_path)
+    install_dir = path.parent.parent if path.parent.name.lower() == 'bin' else path
+    lib_dir = install_dir / 'lib'
+    if lib_dir.is_dir():
+        for name in os.listdir(lib_dir):
+            match = re.fullmatch(r'fragpipe-(\d+\.\d+.*)\.jar', name, re.IGNORECASE)
+            if match is not None:
+                version = parse_fragpipe_version(match.group(1))
+                if version is not None:
+                    return version
+    return parse_fragpipe_version(install_dir.name)
+
+
+@functools.lru_cache(maxsize=None)
+def fragpipe_uses_internal_tools(fragpipe_path):
+    """
+    Check if this FragPipe uses only the tools inside its installation (25.0-build4 and newer), in which case no tools
+    folder or tool paths can be passed to it.
+    :param fragpipe_path: path to the FragPipe executable (<install>/bin/fragpipe) or the installation folder
+    :type fragpipe_path: str
+    :return: bool
+    """
+    version = get_fragpipe_version(fragpipe_path)
+    if version is None:
+        print('Warning: could not determine the FragPipe version of {}. Assuming it is older than {} and uses an '
+              'external tools folder'.format(fragpipe_path, format_fragpipe_version(INTERNAL_TOOLS_VERSION)))
+        return False
+    return version >= INTERNAL_TOOLS_VERSION
+
+
+def format_fragpipe_version(version):
+    """
+    format a version tuple from parse_fragpipe_version as a string (e.g. '25.0-build4')
+    """
+    if version[2] == math.inf:
+        return '{}.{}'.format(version[0], version[1])
+    return '{}.{}-build{}'.format(*version)
+
+
+def warn_tool_paths_ignored(run_label, specified_tools):
+    """
+    Warn that tool paths/versions given in a template are ignored because this FragPipe only uses its internal tools
+    :param run_label: name of the run or test the tools were specified for
+    :type run_label: str
+    :param specified_tools: list of 'tool: path/version' strings that were specified
+    :type specified_tools: list[str]
+    :return: void
+    """
+    print('Warning: {} specifies {}, but MSFragger/Philosopher/IonQuant/etc. paths or versions are no longer supported '
+          'for FragPipe {} and newer and will be IGNORED. FragPipe now always uses the tools inside its own installation '
+          '(<FragPipe>/tools), so the desired tool versions must be provided internally in FragPipe instead.'.format(
+              run_label, ', '.join(specified_tools), format_fragpipe_version(INTERNAL_TOOLS_VERSION)))
 
 
 def update_manifest_linux(manifest_path):
@@ -388,8 +467,11 @@ def make_commands_linux(run_list, output_path, fragpipe_uses_tools_folder, write
     :type run_list: list[FragpipeRun]
     :param output_path: full path to save output file
     :type output_path: str
-    :return: void
-    :rtype:
+    :param fragpipe_uses_tools_folder: for FragPipe older than 25.0-build4: True to pass a tools folder (21.2-build41+),
+    False to pass individual tool paths. Ignored for runs whose FragPipe uses internal tools (25.0-build4+)
+    :type fragpipe_uses_tools_folder: bool
+    :return: list of commands
+    :rtype: list[str]
     """
     batch_path = os.path.join(output_path, 'fragpipe_batch{}.sh'.format(BATCH_INCREMENT))
     output = []
@@ -413,7 +495,23 @@ def make_commands_linux(run_list, output_path, fragpipe_uses_tools_folder, write
         python_arg = ''
         if len(fragpipe_run.python_path) > 0:
             python_arg = ' --config-python {}'.format(update_folder_linux(fragpipe_run.python_path))
-        if fragpipe_uses_tools_folder:
+        if fragpipe_run.uses_internal_tools:
+            # FragPipe 25.0-build4+: tools are internal to FragPipe, so no tools folder or tool paths are passed
+            specified_tools = fragpipe_run.specified_tool_paths()
+            if len(specified_tools) > 0:
+                warn_tool_paths_ignored(fragpipe_run.workflow_path, ['{}: {}'.format(name, path) for name, path in specified_tools.items()])
+            fragpipe_run.update_linux()
+            arg_list = [fragpipe_run.fragpipe_path,
+                        fragpipe_run.workflow_path,
+                        fragpipe_run.manifest_path,
+                        fragpipe_run.output_path,
+                        fragpipe_run.ram,
+                        fragpipe_run.threads,
+                        python_arg,
+                        log_path
+                        ]
+            output.append('{} --headless --workflow {} --manifest {} --workdir {} --ram {} --threads {}{} |& tee {}\n'.format(*arg_list))
+        elif fragpipe_uses_tools_folder:
             arg_list = []
             if fragpipe_run.has_no_tool_paths():
                 # no special versions desired - use the default tools folder for pathing
@@ -594,7 +692,8 @@ if __name__ == '__main__':
         print('Error: could not find any fragpipe in {}'.format(FRAGPIPE_PATH))
         exit(1)
     if len(fragpipes) > 1:
-        fragpipes = sorted(fragpipes)
+        # sort by version so that e.g. build10 comes after build9
+        fragpipes = sorted(fragpipes, key=lambda x: (parse_fragpipe_version(os.path.basename(x)) or (-1, -1, -1), x))
         print('Warning: found multiple fragpipes in {} - using {}'.format(FRAGPIPE_PATH, fragpipes[-1]))
     fp_path = pathlib.Path(fragpipes[-1]) / 'bin' / 'fragpipe'
     main(template, str(fp_path), USE_LINUX, TOOLS_TO_DISABLE)

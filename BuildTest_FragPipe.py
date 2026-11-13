@@ -3,8 +3,13 @@ Module for automatically running build tests on a FragPipe/MSFragger/Philosopher
 Analogous to the old BuildTest_Fragger, but using FragPipe_Batch_Runner for headless FP running.
 
 To Use:
-- copy the FragPipe, MSFragger, Philosopher, and IonQuant to test into the "tools" folder
+- copy the FragPipe to test into FRAGPIPE_FOLDER (a_current, e.g. with Misc_py_scripts/copy_fragpipe_for_testing.py)
+  (FragPipe 25.0-build4 and newer bundle MSFragger/IonQuant/etc. internally: leave the tool versions blank in the
+  template - any tool versions given for these FragPipes are ignored with a warning. For older FragPipe, copy the
+  MSFragger, Philosopher, and IonQuant to test into TOOLS_FOLDER)
 - set up the template with the analysis name, tool versions, and workflow template paths (NOTE: just need matching versions for tools, not full path)
+- manifests and databases are read from the 'manifests' and 'databases' folders next to the template; results go to
+  OUTPUT_FOLDER and the bash script is written next to the template
 - run the script
 - run the generate bash script
 - analyze results with PSM_scripts/RunTools/FragPipe_Test_Results_Better.py (summary counts, per-tool timing, and
@@ -15,9 +20,9 @@ import os
 import pathlib
 import sys
 import Fragpipe_Batch_Runner
-FRAGPIPE_FOLDER = r"Z:\dpolasky\projects\_BuildTests\tools"
-TOOLS_FOLDER = r"Z:\dpolasky\tools"
-NEW_FRAGPIPE = True     # >21.2-build40 specifying tools folder, not individual paths
+FRAGPIPE_FOLDER = r"Z:\dpolasky\tools\_FragPipes\a_current"   # FragPipe installs to test, as fragpipe-<version> folders
+TOOLS_FOLDER = r"Z:\dpolasky\tools"     # MSFragger/Philosopher/IonQuant versions, only used for FragPipe older than 25.0-build4
+NEW_FRAGPIPE = True     # >21.2-build40 specifying tools folder, not individual paths (25.0-build4+ with internal tools is detected automatically)
 
 TEST_TEMPLATE = r"Z:\dpolasky\projects\_BuildTests\_FragPipeTest_template.tsv"
 # TEST_TEMPLATE = r"Z:\dpolasky\projects\_BuildTests\_FragPipeTest_template_speedTest.tsv"
@@ -37,8 +42,8 @@ WORKFLOW_PARAM_OVERRIDES = {'tab-run.delete_temp_files': 'false'}
 DISABLE_TOOLS = False
 CLEAR_PREV_TEMP_FILES = False
 # CLEAR_PREV_TEMP_FILES = True    # clear .pepindex files between runs (using folders below)
-RAW_FOLDER = r"Z:\dpolasky\projects\_BuildTests\raw"
-DB_FOLDER = r"Z:\dpolasky\projects\_BuildTests\databases"
+RAW_FOLDER = str(pathlib.Path(TEST_TEMPLATE).parent / 'raw')
+DB_FOLDER = str(pathlib.Path(TEST_TEMPLATE).parent / 'databases')     # same databases folder the test runs use
 
 # TOOLS_TO_DISABLE = [DisableTools.MSFRAGGER]
 # TOOLS_TO_DISABLE = [DisableTools.MSFRAGGER, DisableTools.PEPTIDEPROPHET, DisableTools.PERCOLATOR, DisableTools.PSMVALIDATION]
@@ -57,11 +62,13 @@ if not DISABLE_TOOLS:
     TOOLS_TO_DISABLE = None
 
 
-def parse_workflow_template(tools_folder, output_folder, outer_template_splits, disable_list=None):
+def parse_workflow_template(tools_folder, base_folder, output_folder, outer_template_splits, disable_list=None):
     """
     parse the workflow template, making a run for each line
-    :param tools_folder: path to tools dir
+    :param tools_folder: path to tools dir (only used for tool versions with FragPipe older than 25.0-build4)
     :type tools_folder: str
+    :param base_folder: build test root folder containing the 'manifests' and 'databases' folders
+    :type base_folder: pathlib.Path
     :param output_folder: output base dir
     :type output_folder: pathlib.Path
     :param outer_template_splits: list of info from outer template (see below)
@@ -76,9 +83,19 @@ def parse_workflow_template(tools_folder, output_folder, outer_template_splits, 
         print('Error: no FragPipe version specified for test {}!'.format(outer_template_splits[0]))
         sys.exit(1)
     fragpipe_path = resolve_tool_path(FRAGPIPE_FOLDER, 'fragpipe', fragpipe_version)
-    msfragger_path = resolve_tool_path(tools_folder, 'MSFragger', outer_template_splits[3].strip(), extension='.jar')
-    phil_path = resolve_tool_path(tools_folder, 'philosopher', outer_template_splits[4].strip())
-    ion_quant_path = resolve_tool_path(tools_folder, 'IonQuant', outer_template_splits[5].strip(), extension='.jar')
+    tool_versions = {'MSFragger': outer_template_splits[3].strip(),
+                     'Philosopher': outer_template_splits[4].strip(),
+                     'IonQuant': outer_template_splits[5].strip()}
+    if Fragpipe_Batch_Runner.fragpipe_uses_internal_tools(fragpipe_path):
+        # FragPipe 25.0-build4+ only uses the tools inside its installation, so tool versions can't be set from the template
+        specified_tools = ['{} {}'.format(name, version) for name, version in tool_versions.items() if version]
+        if len(specified_tools) > 0:
+            Fragpipe_Batch_Runner.warn_tool_paths_ignored('test {} (FragPipe {})'.format(outer_template_splits[0], fragpipe_version), specified_tools)
+        msfragger_path, phil_path, ion_quant_path = '', '', ''
+    else:
+        msfragger_path = resolve_tool_path(tools_folder, 'MSFragger', tool_versions['MSFragger'], extension='.jar')
+        phil_path = resolve_tool_path(tools_folder, 'philosopher', tool_versions['Philosopher'])
+        ion_quant_path = resolve_tool_path(tools_folder, 'IonQuant', tool_versions['IonQuant'], extension='.jar')
 
     # add additional test workflows (not distributed with FragPipe) to each analysis
     if ADDITIONAL_WORKFLOWS_TEMPLATE is not None:
@@ -87,7 +104,7 @@ def parse_workflow_template(tools_folder, output_folder, outer_template_splits, 
             if not os.path.exists(workflow_path):
                 print(f'Warning: workflow {workflow_path} does not exist! skipping')
                 continue
-            runs.append(make_single_run(fragpipe_path, msfragger_path, phil_path, ion_quant_path, tools_folder, output_folder, outer_template_splits, workflow_path, inner_splits, disable_list))
+            runs.append(make_single_run(fragpipe_path, msfragger_path, phil_path, ion_quant_path, base_folder, output_folder, outer_template_splits, workflow_path, inner_splits, disable_list))
 
     # make main tests from built-in FragPipe workflows
     for inner_splits in read_workflow_template(outer_template_splits[1]):
@@ -96,7 +113,7 @@ def parse_workflow_template(tools_folder, output_folder, outer_template_splits, 
         if not os.path.exists(workflow_path):
             print(f'Warning: workflow {workflow_path} does not exist! skipping')
             continue
-        runs.append(make_single_run(fragpipe_path, msfragger_path, phil_path, ion_quant_path, tools_folder, output_folder, outer_template_splits, workflow_path, inner_splits, disable_list))
+        runs.append(make_single_run(fragpipe_path, msfragger_path, phil_path, ion_quant_path, base_folder, output_folder, outer_template_splits, workflow_path, inner_splits, disable_list))
     return runs
 
 
@@ -146,13 +163,14 @@ def resolve_tool_path(folder, prefix, version, extension=''):
     sys.exit(1)
 
 
-def make_single_run(fragpipe_path, msfragger_path, phil_path, ion_quant_path, tools_folder, output_folder, outer_template_splits, workflow_path, inner_splits, disable_list):
+def make_single_run(fragpipe_path, msfragger_path, phil_path, ion_quant_path, base_folder, output_folder, outer_template_splits, workflow_path, inner_splits, disable_list):
     """
-    Helper to make a single fragpipe_run from parsed template info
+    Helper to make a single fragpipe_run from parsed template info. Manifests and databases are read from the
+    'manifests' and 'databases' folders in base_folder (the folder containing the test template)
     """
     fragpipe_run = Fragpipe_Batch_Runner.FragpipeRun(fragpipe=str(pathlib.Path(fragpipe_path) / 'bin' / 'fragpipe'),
                                                      workflow=workflow_path,
-                                                     manifest=str(pathlib.Path(tools_folder).parent / 'manifests' / inner_splits[1]),
+                                                     manifest=str(pathlib.Path(base_folder) / 'manifests' / inner_splits[1]),
                                                      output=str(output_folder / inner_splits[0]),
                                                      ram=outer_template_splits[6],
                                                      threads=outer_template_splits[7],
@@ -161,7 +179,7 @@ def make_single_run(fragpipe_path, msfragger_path, phil_path, ion_quant_path, to
                                                      ionquant=ion_quant_path,
                                                      python="",
                                                      skip_MSFragger=None,
-                                                     database_path=str(pathlib.Path(tools_folder).parent / 'databases' / inner_splits[2]),
+                                                     database_path=str(pathlib.Path(base_folder) / 'databases' / inner_splits[2]),
                                                      disable_list=disable_list
                                                      )
     Fragpipe_Batch_Runner.edit_workflow_params(fragpipe_run.workflow_path, WORKFLOW_PARAM_OVERRIDES)
@@ -173,7 +191,7 @@ def parse_template(template_file, tools_folder, output_folder):
     Parse the template file and generate a dictionary of run name: [list of FragPipeRun objects]
     :param template_file: template with name, workflow template path, fragpipe, msfragger, phil, IQ paths, and ram/threads
     :type template_file: str
-    :param tools_folder: path to tools dir
+    :param tools_folder: path to tools dir (only used for tool versions with FragPipe older than 25.0-build4)
     :type tools_folder: str
     :param output_folder: output base dir
     :type output_folder: str
@@ -181,6 +199,8 @@ def parse_template(template_file, tools_folder, output_folder):
     :rtype: dict
     """
     runs_dict = {}
+    # manifests and databases folders are in the same folder as the template
+    base_folder = pathlib.Path(template_file).parent
     with open(template_file, 'r') as readfile:
         for line in readfile:
             if line.startswith('#'):
@@ -188,7 +208,7 @@ def parse_template(template_file, tools_folder, output_folder):
             splits = line.rstrip('\n').split('\t')
             name = splits[0]
             output_dir = pathlib.Path(output_folder) / name
-            runs_list = parse_workflow_template(tools_folder, output_dir, splits, TOOLS_TO_DISABLE)
+            runs_list = parse_workflow_template(tools_folder, base_folder, output_dir, splits, TOOLS_TO_DISABLE)
             runs_dict[name] = runs_list
     return runs_dict
 

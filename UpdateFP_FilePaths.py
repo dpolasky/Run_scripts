@@ -5,6 +5,7 @@ Intended for viewing results in FP-PDV or running tools from a local Windows mac
 import shutil
 import pathlib
 import os
+import sys
 from Fragpipe_Batch_Runner import update_manifest_windows, update_folder_windows
 
 # path = r"Z:\dpolasky\projects\Glyco\OPair_comparison\Nielsen_skin-TMT-oglyc\__FraggerResults\2025-01-21_semi-STAG-sc12x7_opair-deltas"
@@ -14,7 +15,8 @@ from Fragpipe_Batch_Runner import update_manifest_windows, update_folder_windows
 # path = r"Z:\dpolasky\projects\chemoproteomics\Hsu_Texas_DIA-chemoprot-TransfLearn\__FraggerResults\2026-02-06_DDA-open-diagmine"
 # path = r"Z:\crojaram\Detailed_MO\Output\PXD001468\2025_June\dMO"
 # path = r"D:\_software-tests-D\FPOP_reporter\DIA"
-path = r"Z:\dpolasky\projects\Labile_PTMs\Phospho\Tran_PXD004415_2HCDs\__FraggerResults\2023-01-09_1o-2v-18-base"
+paths = [r"Z:\dpolasky\projects\Glyco\GlycoShepherd\__FraggerResults\2026-11-02_yeast_3species_fullDB"]
+# paths = None
 
 
 def update_glycoshepherd_config(fragpipe_folder_path):
@@ -145,4 +147,13 @@ def main(fragpipe_folder_path):
 
 
 if __name__ == '__main__':
-    main(path)
+    if paths is None:
+        # DirChooser is in the sibling PSM_scripts repo
+        sys.path.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'PSM_scripts'))
+        import DirChooser
+        paths = DirChooser.ask_directories(title='Select the FragPipe results folder to update')
+        if not paths:
+            print('No folder selected')
+            exit(1)
+    for path in paths:
+        main(path)
